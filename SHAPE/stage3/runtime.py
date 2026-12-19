@@ -109,7 +109,7 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
                              source_city="nyc", target_city="ca", personal_scale=None,
                              rank_cache_rows=4096, sampling_seeds=SELECTION_SEEDS,
                              target_home_quota=None, learned_landing_checkpoint=None,
-                             learned_context_checkpoint=None):
+                             learned_context_checkpoint=None, archived_home_quota=False):
     """Build Stage 3 with public population quotas and source-only behavior.
 
     The target-reference slots are retained to reject obsolete callers explicitly;
@@ -158,14 +158,16 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
         transport_provenance=load_v4_transport_provenance(target_grid_csv, target_ids))
     source_projected, source_projection = _project_nominal_ids_to_vocabulary(
         source_reference["grid_id"], source_ids, source_static.spec)
-    target_projection = {"computed": False, "input": "public_population_home_quota"}
+    quota_input = 'archived_aggregate_home_quota' if archived_home_quota else 'public_population_home_quota'
+    target_projection = {"computed": False, "input": quota_input}
     source_homes, source_home_audit = derive_projected_train_homes(
         source_reference, source_projected, source_cohort["users"])
     source_users, unique_source_homes = _unique_user_values(source_cohort["users"], source_homes)
-    probability = quota_probability(target_home_quota, target_ids, target_city=target_city)
+    probability = quota_probability(target_home_quota, target_ids, target_city=target_city,
+                                    archived=archived_home_quota)
     target_home_audit = {
         "contract": target_home_quota["schema"],
-        "input": "public_population_home_quota",
+        "input": quota_input,
         "provenance": dict(target_home_quota["provenance"]),
         "generation_received_target_person_ids": False,
         "generation_received_target_checkins": False,
@@ -209,7 +211,8 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
             seed, source_ids, target_ids, context_weights=context_weights)
         assignments[seed] = _broadcast_user_values(source_cohort["users"], source_users, homes)
         home_audits[seed] = {**audit, "target_city": target_city,
-                            "home_quota_source": "GHS-POP R2023A 2010 residential population"}
+                            "home_quota_source": ("archived aggregate weights; original provenance retained"
+                                if archived_home_quota else "GHS-POP R2023A 2010 residential population")}
 
     progress("fitting source-train opportunity ranks and personal profiles; no target distance statistics")
     source_weights, source_weight_audit = static_poi_weights(source["grid_csv"], source_ids)
@@ -330,8 +333,9 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
             "target_rank_matrix_allocated": False,
             "target_rank_cache_rows": target_rank.cache_rows,
             "target_true_codes_or_reconstructed_H_used": False,
-            "target_train_statistics": [],
-            "target_public_population_statistics": ["residential_home_quota"],
+            "target_train_statistics": ["archived_population_home_marginal"] if archived_home_quota else [],
+            "target_public_population_statistics": [] if archived_home_quota else ["residential_home_quota"],
+            "archived_home_quota_compatibility": archived_home_quota,
             "target_checkins_used_by_generation": False,
             "target_test_locations_read_by_generation": False,
             "target_train_distance_quantiles_used_by_distance_scale": False,

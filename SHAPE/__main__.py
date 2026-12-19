@@ -15,6 +15,7 @@ COMMANDS = {
     'run': ('reproduce', 'main'),
     'pipeline': ('pipeline', 'main'),
     'verify': ('verify', 'main'),
+    'archive': ('archived', 'main'),
 }
 
 

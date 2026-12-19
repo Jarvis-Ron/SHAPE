@@ -15,13 +15,15 @@ GHS_POP_PROVENANCE = {
 }
 
 
-def quota_probability(quota, vocabulary, *, target_city=None):
+def quota_probability(quota, vocabulary, *, target_city=None, archived=False):
     """Normalize precomputed public-population quotas aligned to the static map.
 
     ``home_counts`` are integer allocation weights, not observed target users
     or raw raster population totals. Hamilton allocation later scales their
     normalized mass to the number of source users being transferred.
     """
+    if archived:
+        return archived_quota_probability(quota, vocabulary)
     if not isinstance(quota, dict) or set(quota) != {
             'schema', 'grid_ids', 'home_counts', 'provenance'} \
             or quota['schema'] != HOME_QUOTA_SCHEMA:
@@ -46,9 +48,31 @@ def quota_probability(quota, vocabulary, *, target_city=None):
     return counts / counts.sum()
 
 
-def load_home_quota(path, *, target_city):
+def archived_quota_probability(quota, vocabulary):
+    """Normalize the original result's aggregate weights without relabeling them.
+
+    Only the explicit archive entry point selects this compatibility path. It
+    separately verifies the pinned configuration and quota file SHA-256.
+    """
+    if not isinstance(quota, dict) or set(quota) != {
+            'schema', 'grid_ids', 'home_counts', 'provenance'} \
+            or quota['schema'] != 'target_train_home_quota_v1' \
+            or not isinstance(quota['provenance'], dict):
+        raise ValueError('Expected the archived aggregate home quota')
+    ids = np.asarray(quota['grid_ids'])
+    counts = np.asarray(quota['home_counts'], dtype=np.float64)
+    if ids.ndim != 1 or not len(ids) or ids.dtype.kind not in 'iu' \
+            or np.any(np.diff(ids) <= 0) or not np.array_equal(ids, vocabulary) \
+            or counts.shape != ids.shape or not np.isfinite(counts).all() \
+            or np.any(counts < 0) or np.any(counts != np.floor(counts)) \
+            or not np.isfinite(counts.sum()) or counts.sum() <= 0:
+        raise ValueError('Invalid or unaligned archived home quota')
+    return counts / counts.sum()
+
+
+def load_home_quota(path, *, target_city, archived=False):
     """Read the configured quota file without opening any target trajectories."""
     quota = json.loads(Path(path).read_text(encoding='utf-8'))
     vocabulary = quota.get('grid_ids', []) if isinstance(quota, dict) else []
-    quota_probability(quota, vocabulary, target_city=target_city)
+    quota_probability(quota, vocabulary, target_city=target_city, archived=archived)
     return quota

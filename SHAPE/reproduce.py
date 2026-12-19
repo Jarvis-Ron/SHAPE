@@ -100,9 +100,13 @@ def sampling_tasks(payloads, contract, seeds):
     return [dict(deepcopy(template), sampling_seed=seed) for seed in seeds]
 
 
-def generate(spec, output, device, lanes=1):
+def generate(spec, output, device, lanes=1, *, archived=False):
+    archive_metadata = None
+    if archived:
+        from SHAPE.archived import validate_archive_spec
+        archive_metadata = validate_archive_spec(spec)
     bindings = check_inputs(spec, generation=True)
-    quota = load_home_quota(spec['home_quota'], target_city=spec['target_city'])
+    quota = load_home_quota(spec['home_quota'], target_city=spec['target_city'], archived=archived)
     with np.load(spec['source_codes'], allow_pickle=False) as archive:
         require_current_tokenizer_training(archive)
     output = Path(output)
@@ -118,7 +122,8 @@ def generate(spec, output, device, lanes=1):
                         ('selection_mode', 'selection_temperature', 'distance_mode', 'distance_tau',
                          'attraction_mode', 'attraction_strength')}}})
     # Public GHS-POP population quotas condition home allocation in Stage 3.
-    announce('loading GHS-POP R2023A 2010 residential home quota: ' + spec['home_quota'])
+    announce(('loading archived aggregate home quota: ' if archived else
+              'loading GHS-POP R2023A 2010 residential home quota: ') + spec['home_quota'])
     runtime = prepare_transfer_runtime(source,
         dict(selected_beta=landing['revisit_beta'], binding={'parameters_from': 'fixed_SHAPE'}),
         cohort, None, None, spec['target_grid'], [device] * lanes,
@@ -126,7 +131,8 @@ def generate(spec, output, device, lanes=1):
         personal_scale=dict(FIXED_VARIANT), sampling_seeds=tuple(spec['seeds']),
         target_home_quota=quota, progress=announce,
         learned_landing_checkpoint=spec.get('learned_landing_checkpoint'),
-        learned_context_checkpoint=spec.get('learned_context_checkpoint'))
+        learned_context_checkpoint=spec.get('learned_context_checkpoint'),
+        **({'archived_home_quota': True} if archived else {}))
     results = _run_e2_tasks(sampling_tasks(payloads, contract, spec['seeds']), payloads, runtime,
         stage_label='SHAPE', progress=lambda done, total, task, dev: announce(f'Completed seed {task["sampling_seed"]}: {done}/{total}'),
         **{k: landing[k] for k in ('landing_temperature', 'candidate_top_k',
@@ -149,7 +155,8 @@ def generate(spec, output, device, lanes=1):
         mechanism='shape_source_learned_context_v2',
         tokenizer_training_contract=TOKENIZER_TRAINING_CONTRACT,
         target_reference_read_by_generation=False,
-        target_checkin_generation_use='none',
+        target_checkin_generation_use='archived_aggregate_home_quota_only' if archived else 'none',
+        archived_result=archive_metadata,
         home_quota_input=quota_input,
         prediction_sha256=sha256_file(output / 'predictions.npz')))
     return output / 'predictions.npz'

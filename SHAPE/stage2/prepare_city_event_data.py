@@ -196,7 +196,8 @@ def _load_city_records(city, static_grid):
     return load_ca_checkins(config["checkin_files"])
 
 
-def prepare_active_grids(min_checkins=1):
+def prepare_active_grids(min_checkins=1, output=None):
+    output = Path(output) if output is not None else CA_ACTIVE_PATH
     config = CITY_CONFIG["ca"]
     static_grid = StaticGrid.load(
         _absolute(config["grid_csv"]), city="ca", verify_release=True,
@@ -205,7 +206,7 @@ def prepare_active_grids(min_checkins=1):
         _load_city_records("ca", static_grid), static_grid
     )
     active = write_ca_active_grid_set(
-        mapped, static_grid, CA_ACTIVE_PATH, min_checkins=min_checkins
+        mapped, static_grid, output, min_checkins=min_checkins
     )
     manifest = {
         "schema": "civic_ca_active_grid_manifest_v1",
@@ -213,7 +214,7 @@ def prepare_active_grids(min_checkins=1):
         "grid_csv_sha256": sha256_file(static_grid.csv_path),
         "grid_spec_schema": static_grid.spec.schema_version,
     }
-    CA_ACTIVE_PATH.with_suffix(".manifest.json").write_text(
+    output.with_suffix(".manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     return manifest
@@ -269,6 +270,7 @@ def parse_args(argv=None):
     parser.add_argument("--city", choices=("ca", "nyc", "paris", "all"), default="all")
     parser.add_argument("--config", help="JSON mapping of city names to raw/static/latent/output paths")
     parser.add_argument("--active-only", action="store_true")
+    parser.add_argument("--active-output", type=Path, help="Run-local active grid CSV for --active-only")
     parser.add_argument("--min-checkins", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
@@ -276,6 +278,8 @@ def parse_args(argv=None):
         parser.error("--min-checkins must be positive")
     if args.active_only and args.city not in ("ca", "all"):
         parser.error("--active-only is only valid for CA")
+    if args.active_output and not args.active_only:
+        parser.error("--active-output requires --active-only")
     return args
 
 
@@ -285,7 +289,7 @@ def main(argv=None):
         load_city_paths(args.config)
     set_seed(args.seed)
     if args.active_only:
-        result = prepare_active_grids(args.min_checkins)
+        result = prepare_active_grids(args.min_checkins, args.active_output)
     else:
         cities = ("ca", "nyc", "paris") if args.city == "all" else (args.city,)
         result = {

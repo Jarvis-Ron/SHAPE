@@ -14,7 +14,8 @@ Start with `--mode train`; the checked-in configurations bind data inputs.
 - `reproduce`: use the same `--spec` to generate, then evaluate using equal
   complete-user counts.
 - `train`: reuse prepared Stage 1 events, retrain Stage 2 and all three Stage 3
-  components, then generate and evaluate. Add `--fresh-grid` to refit Stage 1.
+  components, then generate and evaluate. Add `--fresh-grid` to refit Stage 1
+  or `--no-stage1` to use fixed POI similarities.
 
 Select one of `nyc_to_ca`, `nyc_to_paris`, `ca_to_nyc`, `ca_to_paris`, or `all`.
 `--dry-run` shows the command plan without creating a run. `--lanes` controls
@@ -57,3 +58,58 @@ Retraining may produce different parameters across platforms. Checkpoints are
 selected on source validation data, never on target test metrics. The released
 user-selection plans are valid only for the released source/target cohorts;
 evaluation rejects altered populations rather than silently misaligning users.
+
+## Fixed POI similarities without Stage 1
+
+```bash
+python run_full_pipeline.py --mode train --no-stage1 --direction all --device cuda:0
+```
+
+Use `--device cpu` for CPU execution. Add `--dry-run` to inspect the stages.
+The default output is `results/no-stage1`. Choose a fresh `--output` for another
+experiment. You can run one direction by name. A single direction writes its
+own evaluation files and trains its own model.
+
+### What changes
+
+1. `SHAPE/poi_similarity.py` pools distinct, nonempty POI profiles from the
+   CA, NYC and Paris static grids. The first reference is closest to the pool
+   mean. Each subsequent reference maximizes its minimum Jensen–Shannon
+   divergence (JSD) to the selected set. Lexicographic order breaks ties.
+   Each of the 64 coordinates is `exp(-JSD(profile, reference) / 0.10)`
+   using natural logarithms. Nonempty vectors are L2 normalized. Empty and
+   missing cells get zero vectors, with the original missing-cell flag retained.
+2. `SHAPE/stage2/poi_events.py` copies the released source cohort, preserving
+   event order, raw int64 grid IDs and user splits. It overwrites columns
+   `19:83` before training and sets column `125` to 1 to remove the contribution
+   of the old grid clusters to the reconstruction loss. No learned grid
+   checkpoint or grid extraction step is needed. The reference bank and
+   input hashes are in `fit/data/events/poi_grid.npz` and `data_contract.json`.
+3. The tokenizer and Stage 3 components train on the source city with seed 42.
+   The landing head maps the reconstructed vector to a 20-D query. Candidates
+   retain 13 POI proportions, density and six transit attributes. For CA as
+   source, the run builds `fit/data/CA_active_grids.csv` from CA source records
+   for landing-head training. As a target, CA uses all emitted cells. Generation
+   uses static target maps and public population quotas. Only evaluation reads
+   target check-ins.
+
+### How to read the outputs
+
+With `--direction all`, NYC → Paris reuses the NYC → CA fit and CA → Paris
+reuses the CA → NYC fit. Both CA archives are transformed separately because
+their original grid vectors differ. Reuse requires matching source maps, POI
+tables, transformed events, user metadata, splits and grid IDs. A mismatch
+stops the run. Each direction has its own `fit/transfer.json`, home quota and
+evaluation plan. Keep both source fits when reusing these specifications.
+
+For each of seeds 42–46, the evaluator averages 200 matched-user draws.
+`per_seed.csv` contains 20 rows. `summary.md` reports the mean and sample
+standard deviation across the five generation seeds for each metric. This
+measures generation variability with a fixed source fit. Retraining on
+different hardware can change the scores.
+
+To check the four completed evaluations and rebuild just these two tables, run
+
+```bash
+python -m SHAPE.evaluation.poi_summary --output results/no-stage1
+```

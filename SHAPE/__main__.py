@@ -6,6 +6,7 @@ COMMANDS = {
     'train-grid': ('stage1.train_grid_embeddings', 'main'),
     'extract-grid': ('stage1.extract_embeddings', 'main'),
     'prepare-events': ('stage2.prepare_city_event_data', 'main'),
+    'prepare-poi-events': ('stage2.poi_events', 'main'),
     'train-tokenizer': ('stage2.train_tokenizer', 'main'),
     'encode-source': ('stage3.prepare_codes', 'main'),
     'train-landing': ('stage3.landing_head', 'train_main'),

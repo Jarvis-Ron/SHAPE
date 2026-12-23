@@ -55,6 +55,22 @@ python run_full_pipeline.py --mode generate \
 
 Use `--mode reproduce` with the same `--spec` to generate and evaluate together.
 
+## Run without Stage 1
+
+Add `--no-stage1` to replace the learned grid vectors with 64 fixed similarities
+computed from 13 POI proportions. Stage 2 uses these vectors as both input and
+reconstruction target. Stage 3 keeps its 20 static candidate attributes.
+
+```bash
+python run_full_pipeline.py --mode train --no-stage1 --direction all --dry-run
+python run_full_pipeline.py --mode train --no-stage1 --direction all --device cuda:0
+```
+
+This fits NYC and CA once each and evaluates four transfers with five generation
+seeds each. See `results/no-stage1/summary.md` and `results/no-stage1/per_seed.csv`.
+The [POI baseline guide](docs/running.md#fixed-poi-similarities-without-stage-1)
+explains fit sharing, the source data checks and how to rebuild the table.
+
 ## Model and information conditions
 
 - Stage 1 encodes 20-dimensional static grid attributes with shared weights.

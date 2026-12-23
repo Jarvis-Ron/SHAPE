@@ -51,7 +51,7 @@ def read_spec(path, *, require_fitted=True):
         raise ValueError('The reference generation seeds must not change')
     for key in ('source_codes', 'landing_checkpoint', 'source_grid', 'target_grid',
                 'target_reference', 'home_quota', 'source_events', 'tokenizer_checkpoint',
-                'grid_checkpoint', 'user_selection', 'evaluation_metadata',
+                'grid_checkpoint', 'grid_ablation_contract', 'user_selection', 'evaluation_metadata',
                 'learned_landing_checkpoint', 'learned_context_checkpoint'):
         if spec.get(key):
             spec[key] = str((path.parent / spec[key]).resolve())
@@ -64,15 +64,26 @@ def read_spec(path, *, require_fitted=True):
 def check_inputs(spec, *, generation=False, require_fitted=True):
     bindings = {}
     require_bindings(spec, ('home_quota',))
+    if 'grid_ablation' in spec:
+        require_bindings(spec, ('grid_ablation_contract',))
     if require_fitted:
         require_bindings(spec, MODEL_INPUTS)
     for key, expected in spec['expected_sha256'].items():
         if generation and key in ('target_reference', 'user_selection', 'evaluation_metadata'):
             continue
+        if generation and not require_fitted and key == 'source_codes':
+            # Training exports new codes. Never require the release tokenizer's output.
+            continue
         actual = sha256_file(spec[key])
         if actual != expected:
             raise ValueError(f'Input checksum mismatch: {key}')
         bindings[key] = actual
+    if 'grid_ablation_contract' in bindings:
+        contract = json.loads(Path(spec['grid_ablation_contract']).read_text())
+        if (contract['grid_ablation']['variant'] != spec.get('grid_ablation')
+                or contract['city'] != spec['source_city']
+                or contract['grid_csv_sha256'] != bindings['source_grid']):
+            raise ValueError('Inconsistent grid ablation or source binding')
     return bindings
 
 
@@ -151,6 +162,7 @@ def generate(spec, output, device, lanes=1, *, archived=False):
                        **{f'seed_{s}': a for s, a in runtime['source_context_homes'].items()})
     write_json(output / 'runtime.json', _jsonable(provenance))
     write_json(output / 'manifest.json', dict(status='complete', direction=spec['direction'],
+        **({'grid_ablation': spec['grid_ablation']} if 'grid_ablation' in spec else {}),
         configuration=FIXED_VARIANT, seeds=spec['seeds'], input_sha256=bindings,
         mechanism='shape_source_learned_context_v2',
         tokenizer_training_contract=TOKENIZER_TRAINING_CONTRACT,

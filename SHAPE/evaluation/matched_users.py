@@ -108,6 +108,8 @@ def evaluate(spec, prediction_file, output):
                   training_seed=42, metrics=summarize(draws, seeds),
                   input_sha256=bindings, prediction_sha256=sha256_file(prediction_file),
                   interpretation='Each seed is evaluated separately. Mean and sample SD across five seed means; users are never pooled across seeds.')
+    if 'grid_ablation' in spec:
+        result['grid_ablation'] = spec['grid_ablation']
     np.savez_compressed(out / 'metric_draws.npz', **draws)
     write_json(out / 'result.json', result)
     rows = ['| Metric | Mean | Seed SD |', '|---|---:|---:|']

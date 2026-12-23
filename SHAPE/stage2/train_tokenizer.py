@@ -13,7 +13,7 @@ import torch
 from .config import CITY_DATA_DIRS, MODULE2_CONFIG
 from .data import get_dataloaders
 from .tokenizer import MIXED_QUANTIZER_PRESETS, SUPPORTED_QUANTIZERS, build_tokenizer
-from .trainer import train_vqvae
+from .trainer import set_seed, train_vqvae
 
 
 REQUIRED_DATA_FILES = (
@@ -247,6 +247,8 @@ def main(argv=None):
         if config.get(key) != value:
             raise ValueError('SHAPE training requires %s=%r' % (key, value))
     _validate_event_data(config["data_dir"], config)
+    # Seed model initialization and data sampling before train_vqvae seeds the loop.
+    set_seed(config["seed"])
     device = torch.device(
         args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     )

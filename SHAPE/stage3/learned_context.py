@@ -212,12 +212,13 @@ def load_context(path,*,source_codes,landing_checkpoint,source_grid,learned_land
     return model.eval(),state
 
 
-def fit(codes,landing_checkpoint,source_grid,learned_landing_checkpoint,pooled_grids,output,device='cpu'):
+def fit(codes,landing_checkpoint,source_grid,learned_landing_checkpoint,pooled_grids,output,device='cpu',
+        grid_latents=None):
     from SHAPE.gridspec import StaticGrid
     from SHAPE.stage3.contracts import load_npz,require_current_tokenizer_training,sha256_file,write_json
     from SHAPE.stage3.grid_projection import _project_nominal_ids_to_vocabulary
     from SHAPE.stage3.group_index import repair_group_index,load_v4_transport_provenance
-    from SHAPE.stage3.landing_head import load_landing_runtime,load_canonical_grid_attributes
+    from SHAPE.stage3.landing_head import STAGE1_MODE, landing_keys, load_landing_runtime, load_canonical_grid_attributes
     from SHAPE.stage3.opportunity_rank import SpatialRankIndex,static_poi_weights
     from SHAPE.stage3.prototype_semantics import fit_train_code_attraction_semantics
     from SHAPE.stage3.rank_semantics import fit_train_rank_distance_semantics,RANK_PIECEWISE_EDGES
@@ -226,7 +227,8 @@ def fit(codes,landing_checkpoint,source_grid,learned_landing_checkpoint,pooled_g
     output=Path(output);output.mkdir(parents=True,exist_ok=False)
     torch.manual_seed(42);np.random.seed(42);torch.set_num_threads(1);device=torch.device(device)
     ref=load_npz(codes);require_current_tokenizer_training(ref);city=str(ref['source_city'].item())
-    head,_,_,centers,ids,_,frozen=load_landing_runtime(landing_checkpoint,None,source_grid,device,vocabulary_policy='all_emitted')
+    head,table,raw_attributes,centers,ids,_,frozen=load_landing_runtime(
+        landing_checkpoint,grid_latents,source_grid,device,vocabulary_policy='all_emitted')
     head.requires_grad_(False)
     scorer,_=load_learned_landing(learned_landing_checkpoint,source_codes=codes,landing_checkpoint=landing_checkpoint,source_grid=source_grid,source_city=city)
     scorer=scorer.to(device).requires_grad_(False)
@@ -243,7 +245,9 @@ def fit(codes,landing_checkpoint,source_grid,learned_landing_checkpoint,pooled_g
     if sorted(map(sha256_file,pooled_grids))!=sorted(frozen['normalization']['fit_grid_csv_sha256']):
         raise ValueError('pooled static maps changed from original landing head')
     sorted_pool=torch.as_tensor(np.sort(pool,axis=0).copy(),device=device)
-    attributes=torch.as_tensor(load_canonical_grid_attributes(source_grid)[0],device=device)
+    attributes=torch.as_tensor(raw_attributes,device=device)
+    # Only the attributes have trainable clipping bounds. Keep the Stage 1 block frozen.
+    embeddings=table[:,attributes.shape[1]:] if frozen['landing_mode']==STAGE1_MODE else None
     print('Building causal count records',flush=True)
     records=memory_records(ref,projected,ids);data={s:pack_memory(rows,ref,device) for s,rows in records.items()};del records
     origins=np.unique(np.concatenate([d['origin'].cpu().numpy() for d in data.values()]))
@@ -264,7 +268,8 @@ def fit(codes,landing_checkpoint,source_grid,learned_landing_checkpoint,pooled_g
             idx=torch.as_tensor(order[left:left+256],device=device);origin,code,gold=(d[k][idx].long() for k in ['origin','code','gold'])
             row=torch.searchsorted(lookup,origin);b=fine[row].long()
             with torch.set_grad_enabled(training):
-                normalized=F.normalize(model.normalize(attributes,sorted_pool),dim=-1)
+                keys=landing_keys(model.normalize(attributes,sorted_pool),embeddings)
+                normalized=F.normalize(keys,dim=-1)
                 attribute=scale*queries[d['event'][idx]]@normalized.T
                 c=model.counts();counts=d['memory_counts'][idx]+c[0]*d['home'][idx]+c[1]*d['anchor'][idx]
                 memory=torch.zeros_like(attribute).scatter_add_(1,d['memory_positions'][idx].long(),counts)
@@ -306,6 +311,7 @@ def fit(codes,landing_checkpoint,source_grid,learned_landing_checkpoint,pooled_g
 def main(argv=None):
     p=argparse.ArgumentParser();p.add_argument('--codes',required=True);p.add_argument('--landing-checkpoint',required=True)
     p.add_argument('--source-grid',required=True);p.add_argument('--learned-landing-checkpoint',required=True)
+    p.add_argument('--grid-latents',help='Source Stage 1 embeddings for a stage1_attributes head')
     p.add_argument('--pooled-grids',nargs='+',required=True);p.add_argument('--output',required=True);p.add_argument('--device',default='cpu')
     fit(**vars(p.parse_args(argv)))
 

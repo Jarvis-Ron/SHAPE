@@ -13,6 +13,7 @@ from SHAPE.stage3.learned_context import load_context
 from SHAPE.stage3.learned_landing import load_learned_landing
 from SHAPE.stage3.metrics import primary_subset
 from SHAPE.stage3.home_quota import load_home_quota, quota_probability
+from SHAPE.stage3.landing_head import load_landing_runtime, validate_landing_bindings
 
 
 def verify_model(spec, tokenizer_hash):
@@ -22,6 +23,10 @@ def verify_model(spec, tokenizer_hash):
     if any(tokenizer['config'].get(k, 0) != 0 for k in ('jump_aux_weight', 'poi_aux_weight', 'time_aux_weight')):
         raise ValueError('Stage 2 auxiliary supervision must be disabled')
     head = torch.load(spec['landing_checkpoint'], map_location='cpu', weights_only=False)
+    validate_landing_bindings(head, spec['expected_sha256'])
+    if spec.get('target_grid_latents'):
+        load_landing_runtime(spec['landing_checkpoint'], spec['target_grid_latents'],
+                             spec['target_grid'], 'cpu')
     if head['tokenizer_sha256'] != tokenizer_hash or head['codes_sha256'] != sha256_file(spec['source_codes']):
         raise ValueError('Landing/source archive binding changed')
     common = {k: spec[k] for k in ('source_codes', 'landing_checkpoint', 'source_grid', 'source_city')}

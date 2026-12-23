@@ -11,7 +11,7 @@ import numpy as np
 import torch
 from .config import MODULE1_CONFIG
 from .grid_text_encoder import CityGridEmbedding, load_grid_features
-from SHAPE.gridspec import StaticGrid, verify_all_candidate_files
+from SHAPE.gridspec import StaticGrid, sha256_file, verify_all_candidate_files
 
 
 CITY_CSV_PATHS = {
@@ -37,10 +37,12 @@ def _build_model():
 
 def run_extraction(
         output_dir=MODULE1_CONFIG["output_dir"], device=None, csv_paths=None,
-        checkpoint_path=None, force=False):
+        checkpoint_path=None, force=False, cities=None):
     """Load one trained M1 checkpoint and write sparse `<city>_latent.npz` files."""
     released_inputs = csv_paths is None
     csv_paths = dict(CITY_CSV_PATHS if csv_paths is None else csv_paths)
+    if cities is not None:
+        csv_paths = {city: csv_paths[city] for city in cities}
     checkpoint_path = checkpoint_path or os.path.join(
         MODULE1_CONFIG["save_dir"], MODULE1_CONFIG["model_name"]
     )
@@ -66,6 +68,7 @@ def run_extraction(
     resolved_device = torch.device(
         device or ("cuda" if torch.cuda.is_available() else "cpu")
     )
+    checkpoint_sha256 = sha256_file(checkpoint_path)
     state = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state_dict = state.get("model_state_dict", state)
     model = _build_model()
@@ -122,6 +125,8 @@ def run_extraction(
                 output_paths[city], grid_ids=np.asarray(latent_ids, dtype=np.int64),
                 embeddings=np.asarray(latent, dtype=np.float32),
                 city=np.asarray(city.lower()),
+                grid_checkpoint_sha256=np.asarray(checkpoint_sha256),
+                grid_csv_sha256=np.asarray(sha256_file(csv_path)),
             )
             results[city] = {
                 "path": os.fspath(output_paths[city]),
@@ -137,11 +142,12 @@ def run_extraction(
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="Extract M1 city latents for zero-shot stage-one M2 data"
+        description="Extract shared Stage 1 grid embeddings for source events and Stage 3 landing"
     )
     parser.add_argument("--output-dir", default=MODULE1_CONFIG["output_dir"])
     parser.add_argument("--device", default=None)
     parser.add_argument("--checkpoint", default=None)
+    parser.add_argument("--cities", nargs="+", choices=tuple(CITY_CSV_PATHS))
     parser.add_argument("--force", action="store_true")
     return parser.parse_args(argv)
 
@@ -152,6 +158,7 @@ def main(argv=None):
         output_dir=args.output_dir,
         device=args.device,
         checkpoint_path=args.checkpoint,
+        cities=args.cities,
         force=args.force,
     )
     for city, result in results.items():

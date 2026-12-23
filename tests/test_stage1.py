@@ -21,6 +21,7 @@ from SHAPE.stage1.config import MODULE1_CONFIG
 from SHAPE.stage1.extract_embeddings import _build_model, run_extraction
 from SHAPE.stage1.grid_text_encoder import load_grid_features
 from SHAPE.stage1.train_grid_embeddings import run_training
+from SHAPE.gridspec import sha256_file
 
 
 def _write_city_csv(path, n_grids=4):
@@ -74,6 +75,8 @@ def test_m1_checkpoint_extraction_writes_stage_one_latent(tmp_path):
 
     with np.load(output_dir / "ca_latent.npz", allow_pickle=False) as latent:
         assert latent["embeddings"].shape == (4, 64)
+        assert latent["grid_checkpoint_sha256"].item() == sha256_file(checkpoint)
+        assert latent["grid_csv_sha256"].item() == sha256_file(csv_path)
         assert latent["grid_ids"].dtype == np.int64
         assert np.array_equal(latent["grid_ids"], np.arange(4))
     assert result["ca"]["shape"] == [4, 64]

@@ -14,7 +14,8 @@ from SHAPE.stage2.config import TOKENIZER_TRAINING_CONTRACT
 from SHAPE.stage3.contracts import require_current_tokenizer_training
 from SHAPE.stage3.tasks import FIXED_VARIANT
 from SHAPE.stage3.group_index import load_v4_transport_provenance, repair_group_index
-from SHAPE.stage3.landing_head import load_canonical_grid_attributes, load_landing_runtime
+from SHAPE.stage3.landing_head import (load_canonical_grid_attributes, load_landing_runtime,
+                                       validate_landing_bindings)
 from SHAPE.stage3.sampler import _distance_row_km, attraction_distribution
 from SHAPE.stage3.source_semantics import _load_codes_artifact, derive_projected_train_homes
 from SHAPE.stage3.prototype_semantics import ATTRACTION_SMOOTHING, cohort_split_view, fit_train_code_attraction_semantics
@@ -109,7 +110,8 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
                              source_city="nyc", target_city="ca", personal_scale=None,
                              rank_cache_rows=4096, sampling_seeds=SELECTION_SEEDS,
                              target_home_quota=None, learned_landing_checkpoint=None,
-                             learned_context_checkpoint=None, archived_home_quota=False):
+                             learned_context_checkpoint=None, archived_home_quota=False,
+                             target_grid_latents=None):
     """Build Stage 3 with public population quotas and source-only behavior.
 
     The target-reference slots are retained to reject obsolete callers explicitly;
@@ -132,11 +134,27 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
                                     verify_release=verify_release)
     target_static = StaticGrid.load(target_grid_csv, city=target_city,
                                     verify_release=verify_release)
-    loaded = load_landing_runtime(source["checkpoint"], None, target_grid_csv,
-                                  torch.device(devices[0]), vocabulary_policy="all_emitted")
+    # Apply learned quantiles before composing the table. Replacing it later with
+    # normalized attributes would discard the target city's Stage 1 vectors.
+    normalization = None
+    if learned_context_checkpoint is not None:
+        if learned_landing_checkpoint is None:
+            raise ValueError("learned context requires learned rank landing")
+        from SHAPE.stage3.learned_context import load_context, context_inputs
+        context_model, context_state = load_context(learned_context_checkpoint,
+            source_codes=source["reference_codes"], landing_checkpoint=source["checkpoint"],
+            source_grid=source["grid_csv"], learned_landing_checkpoint=learned_landing_checkpoint,
+            source_city=source_city)
+        normalization = context_state["normalization"]
+    loaded = load_landing_runtime(source["checkpoint"], target_grid_latents, target_grid_csv,
+                                  torch.device(devices[0]), vocabulary_policy="all_emitted",
+                                  normalization=normalization)
     model, target_tensor, _, target_centers, target_ids, target_binding, state = loaded
-    if state.get("landing_mode") != "l2_attributes" \
-            or str(state.get("source_city", "")).lower() != source_city \
+    validate_landing_bindings(state, source["binding"])
+    if target_grid_latents is not None and (target_binding["city"] != target_city or
+            target_binding["latents_sha256"] != source["binding"]["target_grid_latents"]):
+        raise ValueError("Stage 1 target city or embedding checksum changed")
+    if str(state.get("source_city", "")).lower() != source_city \
             or state.get("tokenizer_sha256") != source_cohort["tokenizer_sha256"] \
             or state.get("codes_sha256") != source_cohort["reference_codes_sha256"]:
         raise RuntimeError("source frozen landing/tokenizer/reference binding changed")
@@ -145,7 +163,7 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
     if not np.array_equal(fitted_source_ids, source_ids):
         # Historical CA heads use a source-training vocabulary. The new rank
         # geometry includes the complete static map without changing the head.
-        if source_city != "ca" or not len(fitted_source_ids) \
+        if target_grid_latents is not None or source_city != "ca" or not len(fitted_source_ids) \
                 or not np.isin(fitted_source_ids, source_ids).all():
             raise RuntimeError("frozen landing source grid vocabulary is incompatible")
     if len(target_ids) != len(target_static) or not np.array_equal(target_ids, target_static.grid_ids):
@@ -180,14 +198,7 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
         target_context, target_context_audit = selected_home_context(
             target_raw, target_group, target_centers, np.flatnonzero(probability > 0))
     else:
-        if learned_landing_checkpoint is None:
-            raise ValueError("learned context requires learned rank landing")
-        from SHAPE.stage3.learned_context import load_context, context_inputs
-        from SHAPE.stage3.landing_head import apply_pooled_quantiles
         from SHAPE.stage3.contracts import sha256_file
-        context_model, context_state=load_context(learned_context_checkpoint,
-            source_codes=source["reference_codes"],landing_checkpoint=source["checkpoint"],
-            source_grid=source["grid_csv"],learned_landing_checkpoint=learned_landing_checkpoint,source_city=source_city)
         context_values=context_model.export_values()
         context_weights=(context_values['residential_cost_weight'],context_values['poi_cost_weight'])
         def make_context(raw,group,centers,required):
@@ -198,9 +209,7 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
         progress("building source-learned soft home contexts under unchanged quotas")
         source_context,source_context_audit=make_context(source_raw,source_group,source_centers,np.searchsorted(source_ids,unique_source_homes))
         target_context,target_context_audit=make_context(target_raw,target_group,target_centers,np.flatnonzero(probability>0))
-        attributes,_,_,_=load_canonical_grid_attributes(target_grid_csv)
         state=dict(state,normalization=context_state['normalization'])
-        target_tensor=torch.as_tensor(apply_pooled_quantiles(attributes,state['normalization']),device=devices[0])
         context_audit=dict(checkpoint_sha256=sha256_file(learned_context_checkpoint),values=context_values,
             normalization=state['normalization'],best_epoch=context_state['best_epoch'],
             home_best_epoch=context_state['home_best_epoch'],target_trajectory_training=False)
@@ -326,6 +335,7 @@ def prepare_transfer_runtime(source, closeout, source_cohort, target_reference,
             "source_distance_semantics": source_piecewise,
             "source_fitted_grid_rows": len(fitted_source_ids),
             "source_rank_grid_rows": len(source_ids),
+            "landing_mode": state["landing_mode"],
             "target_grid_binding": target_binding, "normalization": state["normalization"],
             "projections": {"source": source_projection, "target": target_projection},
             "group_repairs": {source_city: source_repair, target_city: target_repair},

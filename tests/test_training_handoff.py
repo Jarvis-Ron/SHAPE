@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader
 from SHAPE.stage2.train_tokenizer import parse_args, build_training_config
 from SHAPE.stage3 import prepare_codes as exporter
 from SHAPE.stage3.contracts import load_npz, sha256_file
-from SHAPE.stage3.landing_head import train_landing_head, load_landing_runtime
+from SHAPE.stage3.landing_head import STAGE1_MODE, train_landing_head, load_landing_runtime
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,7 +50,8 @@ def test_public_training_cli_only_accepts_fixed_mechanism():
             parse_args([option, value])
 
 
-def test_codes_export_and_source_landing_training_are_connected(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', ['l2_attributes', STAGE1_MODE])
+def test_codes_export_and_source_landing_training_are_connected(tmp_path, monkeypatch, mode):
     torch.manual_seed(42)
     grid_path=ROOT/'dataset/NYC_grid_merged_features.csv'
     grid=StaticGrid.load(grid_path,city='nyc')
@@ -115,14 +116,30 @@ def test_codes_export_and_source_landing_training_are_connected(tmp_path, monkey
     assert np.isfinite(evaluated['reconstructed_h']).all()
     assert str(evaluated['tokenizer_training_contract'])==config['tokenizer_training_contract']
     landing=tmp_path/'landing.pth'
-    history=train_landing_head(codes,None,grid_path,landing,
-        epochs=1,batch_size=16,mode='l2_attributes',normalization_grid_csvs=[grid_path])
+    target_path=ROOT/'dataset/PARIS_grid_merged_features.csv'
+    target=StaticGrid.load(target_path,city='paris')
+    source_latents=target_latents=None
+    binding={}
+    if mode == STAGE1_MODE:
+        rng=np.random.default_rng(42)
+        def vectors(city, path, grid_ids):
+            dest=tmp_path/f'{city}_latent.npz'
+            np.savez_compressed(dest,city=city,grid_ids=grid_ids,grid_csv_sha256=sha256_file(path),
+                grid_checkpoint_sha256='a'*64,embeddings=rng.normal(size=(len(grid_ids),64)).astype('f'))
+            return dest
+        source_latents=vectors('nyc',grid_path,grid.grid_ids)
+        target_latents=vectors('paris',target_path,target.grid_ids)
+        binding=dict(grid_checkpoint='a'*64, source_grid=sha256_file(grid_path),
+                     source_grid_latents=sha256_file(source_latents),
+                     target_grid_latents=sha256_file(target_latents))
+    history=train_landing_head(codes,source_latents,grid_path,landing,
+        epochs=1,batch_size=16,mode=mode,normalization_grid_csvs=[grid_path])
     assert history['source_city']=='nyc'
     assert history['codes_sha256']==sha256_file(codes)
     assert history['best_epoch']==1
-    runtime=load_landing_runtime(landing,None,grid_path,torch.device('cpu'),
+    runtime=load_landing_runtime(landing,source_latents,grid_path,torch.device('cpu'),
                                  vocabulary_policy='all_emitted')
-    assert runtime is not None
+    assert runtime[0].latent_dim == (84 if mode == STAGE1_MODE else 20)
     # Exercise the production Stage-3 boundary on the new tokenizer/landing pair.
     # Use the actual bundled public-population quota and static Paris map.
     from SHAPE.stage3.source_cohort import load_g0_cohort
@@ -135,17 +152,20 @@ def test_codes_export_and_source_landing_training_are_connected(tmp_path, monkey
     payloads=build_source_payloads(cohort)
     contract=load_contract()
     params=contract['frozen_landing']
-    target_path=ROOT/'dataset/PARIS_grid_merged_features.csv'
-    target=StaticGrid.load(target_path,city='paris')
     quota=load_home_quota(ROOT/'dataset/home_quotas/nyc_to_paris.json', target_city='paris')
     source=dict(reference_codes=codes,checkpoint=landing,grid_csv=grid_path,
-        binding={},arms={'D1A1_raw':{'parameters':{key:params[key] for key in
+        binding=binding,arms={'D1A1_raw':{'parameters':{key:params[key] for key in
             ('selection_mode','selection_temperature','distance_mode','distance_tau',
              'attraction_mode','attraction_strength')}}})
     transferred=prepare_transfer_runtime(source,dict(selected_beta=1.,binding={}),cohort,
         None,None,target_path,['cpu'],source_city='nyc',target_city='paris',
-        personal_scale=dict(FIXED_VARIANT),target_home_quota=quota,sampling_seeds=(42,))
+        personal_scale=dict(FIXED_VARIANT),target_home_quota=quota,sampling_seeds=(42,),
+        target_grid_latents=target_latents)
     audit=transferred['provenance']
+    assert audit['landing_mode']==mode
+    if mode == STAGE1_MODE:
+        assert audit['target_grid_binding']['latents_sha256']==binding['target_grid_latents']
+        assert transferred['lanes'][0]['target'].shape==(len(target.grid_ids),84)
     assert audit['pareto_distance_cost'] is False
     assert audit['target_train_distance_quantiles_used_by_distance_scale'] is False
     assert audit['target_train_statistics']==[]

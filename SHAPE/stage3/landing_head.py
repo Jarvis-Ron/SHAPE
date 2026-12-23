@@ -168,7 +168,7 @@ def apply_pooled_quantiles(table, normalization):
 
 
 def _representation_table(mode, grid_latents, grid_csv, normalization=None,
-                          *, vocabulary_policy="legacy"):
+                          *, vocabulary_policy="legacy", ca_active_grids=None):
     if vocabulary_policy not in ("legacy", "all_emitted"):
         raise ValueError("unknown landing vocabulary policy")
     attributes, centers, attribute_ids, attribute_binding = \
@@ -182,11 +182,9 @@ def _representation_table(mode, grid_latents, grid_csv, normalization=None,
         except ValueError:
             city_key = None
         if city_key == "CA" and vocabulary_policy == "legacy":
-            active_path = Path("dataset/CA_active_grids.csv")
+            active_path = Path(ca_active_grids or "dataset/CA_active_grids.csv")
             if not active_path.is_file():
-                raise FileNotFoundError(
-                    "CA L2 landing requires dataset/CA_active_grids.csv"
-                )
+                raise FileNotFoundError(f"CA L2 landing requires {active_path}")
             active_grid = StaticGrid.load(
                 grid_csv, city="ca", active_ids_path=active_path
             )
@@ -302,7 +300,7 @@ def train_landing_head(
     codes, grid_latents, grid_csv, output, device=torch.device("cpu"),
     epochs=20, batch_size=4096, hidden_dim=128, lr=1e-3,
     weight_decay=1e-5, patience=5, seed=42, mode="raw_m1",
-    normalization_grid_csvs=None,
+    normalization_grid_csvs=None, *, ca_active_grids=None,
 ):
     """Train only on the source city bound into the daily-code archive."""
     _set_seed(seed)
@@ -324,7 +322,7 @@ def train_landing_head(
             normalization_grid_csvs or [grid_csv]
         )
     table_np, _, _, vocabulary_ids, table_binding = _representation_table(
-        mode, grid_latents, grid_csv, normalization
+        mode, grid_latents, grid_csv, normalization, ca_active_grids=ca_active_grids
     )
     train_h, train_grid, train_previous = _map_split_to_vocabulary(
         train_h, train_grid, train_previous, vocabulary_ids
@@ -428,6 +426,7 @@ def train_main(argv=None):
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--mode", choices=("l2_attributes",), default="l2_attributes")
+    parser.add_argument("--ca-active-grids", help="Source CA active grids for fitting the landing head")
     parser.add_argument(
         "--normalization-grid-csv", action="append", default=[],
         help="Grid CSVs pooled to fit the L2 20-D q05/q95 normalizer",
@@ -440,6 +439,6 @@ def train_main(argv=None):
         args.codes, args.grid_latents, args.grid_csv, args.output,
         _device(args.device), args.epochs, args.batch_size, args.hidden_dim,
         args.lr, args.weight_decay, args.patience, args.seed,
-        args.mode, args.normalization_grid_csv,
+        args.mode, args.normalization_grid_csv, ca_active_grids=args.ca_active_grids,
     )
     print(json.dumps({"best_epoch": result["best_epoch"]}, indent=2))

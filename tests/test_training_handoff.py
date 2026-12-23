@@ -50,7 +50,8 @@ def test_public_training_cli_only_accepts_fixed_mechanism():
             parse_args([option, value])
 
 
-def test_codes_export_and_source_landing_training_are_connected(tmp_path, monkeypatch):
+@pytest.mark.parametrize("poi_baseline", [False, True])
+def test_codes_export_and_source_landing_training_are_connected(tmp_path, monkeypatch, poi_baseline):
     torch.manual_seed(42)
     grid_path=ROOT/'dataset/NYC_grid_merged_features.csv'
     grid=StaticGrid.load(grid_path,city='nyc')
@@ -72,7 +73,14 @@ def test_codes_export_and_source_landing_training_are_connected(tmp_path, monkey
         metadata.append(dict(user_id=user,length=len(instants)))
     data=tmp_path/'events'
     save_sparse_event_dataset(sequences,metadata,
-        {'train':{'u0','u3'},'val':{'u1'},'test':{'u2'}},data,{'city':'nyc'})
+        {'train':{'u0','u3'},'val':{'u1'},'test':{'u2'}},data,
+        {'city':'nyc', 'grid_csv_sha256':sha256_file(grid_path)})
+    if poi_baseline:
+        from SHAPE.stage2.poi_events import prepare
+        prepare('nyc', grid_path, data, tmp_path/'poi-events')
+        data = tmp_path/'poi-events'
+        with np.load(data/'event_driven_data.npz') as archive:
+            sequences = {user: archive[f'arr_{i}'] for i, user in enumerate(sorted(sequences))}
     config=dict(MODULE2_CONFIG,city='nyc',d_model=8,nhead=2,
                 num_encoder_layers=1,num_decoder_layers=1,dim_feedforward=16,dropout=0.0,
                 epochs=1,patience=3,fsq_min_active_codes=1,fsq_min_perplexity=1,

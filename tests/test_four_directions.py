@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from SHAPE.pipeline import DIRECTIONS, ROOT, main as pipeline_main, train, training_plan
-from SHAPE.reproduce import MODEL_INPUTS, check_inputs, generate, read_spec
+from SHAPE.reproduce import (MODEL_INPUTS, STAGE1_INPUTS, STAGE1_MECHANISM,
+                             check_inputs, generate, read_spec)
 from SHAPE.evaluation.matched_users import summarize, validate_plans, user_hash, take_users
 from SHAPE.stage3.home_quota import GHS_POP_PROVENANCE, HOME_QUOTA_SCHEMA, load_home_quota, quota_probability
 from SHAPE.stage3.contracts import sha256_file
@@ -62,11 +63,33 @@ def test_data_only_spec_rejects_generation_before_creating_output(tmp_path):
     assert not output.exists()
 
 
-def test_training_binds_new_model_files_for_generation(tmp_path, monkeypatch):
+@pytest.mark.parametrize('with_grid,reuse', [(False, False), (True, False), (True, True)])
+def test_training_binds_new_model_files_for_generation(tmp_path, monkeypatch, with_grid, reuse):
     spec = read_spec(ROOT / 'configs/nyc_to_paris.json', require_fitted=False)
+    checkpoint = tmp_path / 'grid.pth' if with_grid else None
+    if with_grid:
+        checkpoint.write_bytes(b'encoder')
+    tokenizer = tmp_path / 'tokenizer.pth' if reuse else None
+    if reuse:
+        tokenizer.write_bytes(b'fixed source tokenizer')
+        codes = tmp_path / 'fixed.npz'
+        np.savez(codes, source_city='nyc', tokenizer_sha256=sha256_file(tokenizer),
+                 tokenizer_training_contract=spec['tokenizer_training_contract'])
+        spec['source_codes'] = str(codes)
+        spec['expected_sha256']['source_codes'] = sha256_file(codes)
+        with pytest.raises(RuntimeError, match='tokenizer_sha256 mismatch'):
+            train(spec, tmp_path / 'wrong', 'cpu', grid_checkpoint=checkpoint, reuse_tokenizer=checkpoint)
 
     def fake_fit(command, **kwargs):
         stage = command[4]
+        if stage == 'extract-grid':
+            directory = Path(command[command.index('--output-dir') + 1])
+            directory.mkdir()
+            for city in ('nyc', 'paris'):
+                (directory / f'{city}_latent.npz').write_bytes(city.encode())
+            return
+        if stage == 'prepare-events':
+            return
         if stage == 'train-tokenizer':
             path = Path(command[command.index('--save-dir') + 1]) / 'tokenizer.pth'
         else:
@@ -79,14 +102,29 @@ def test_training_binds_new_model_files_for_generation(tmp_path, monkeypatch):
         path.write_bytes(stage.encode())
 
     monkeypatch.setattr('SHAPE.pipeline.subprocess.run', fake_fit)
-    fitted = train(spec, tmp_path / 'fit', 'cpu')
+    fitted = train(spec, tmp_path / 'fit', 'cpu', grid_checkpoint=checkpoint, reuse_tokenizer=tokenizer)
     reloaded = read_spec(tmp_path / 'fit/transfer.json')
     bindings = check_inputs(reloaded, generation=True)
     assert set(MODEL_INPUTS) <= set(bindings)
     assert reloaded == fitted
-    assert bindings['source_codes'] != spec['expected_sha256']['source_codes']
-    assert reloaded['source_events'] == spec['source_events']
-    assert 'grid_checkpoint' not in reloaded
+    if reuse:
+        assert bindings['source_codes'] == spec['expected_sha256']['source_codes']
+        assert reloaded['tokenizer_checkpoint'] == str(tokenizer)
+        commands = json.loads((tmp_path / 'fit/training_manifest.json').read_text())['commands']
+        assert [c[4] for c in commands] == ['extract-grid', 'train-landing',
+                                           'train-landing-weights', 'train-context']
+        for command in commands[1:]:
+            assert command[command.index('--codes') + 1] == str(codes)
+    else:
+        assert bindings['source_codes'] != spec['expected_sha256']['source_codes']
+    if with_grid:
+        assert reloaded['mechanism'] == STAGE1_MECHANISM
+        assert set(STAGE1_INPUTS) <= set(bindings)
+        assert reloaded['grid_checkpoint'] == str(checkpoint)
+        assert reloaded['source_events'] == (spec['source_events'] if reuse else str(tmp_path / 'fit/data/events'))
+    else:
+        assert reloaded['source_events'] == spec['source_events']
+        assert 'grid_checkpoint' not in reloaded
 
     generated = []
     monkeypatch.setattr('SHAPE.pipeline.generate', lambda spec, output, device, lanes:
@@ -94,6 +132,13 @@ def test_training_binds_new_model_files_for_generation(tmp_path, monkeypatch):
     pipeline_main(['--mode', 'generate', '--spec', str(tmp_path / 'fit/transfer.json'),
                    '--output', str(tmp_path / 'rerun')])
     assert generated == [fitted]
+    if with_grid:
+        Path(reloaded['target_grid_latents']).write_bytes(b'changed')
+        with pytest.raises(ValueError, match='checksum mismatch: target_grid_latents'):
+            check_inputs(reloaded, generation=True)
+        del reloaded['target_grid_latents']
+        with pytest.raises(ValueError, match='bound input'):
+            check_inputs(reloaded, generation=True)
 
 
 def test_seed_sd_uses_five_means_and_never_pools_user_populations():
@@ -143,6 +188,17 @@ def test_training_graph_fits_both_learned_components_on_source_only(direction, t
     assert set(paths) == {spec['source_city']}
     fresh, _ = training_plan(spec, tmp_path, fresh_grid=True)
     assert [c[4] for c in fresh[:3]] == ['train-grid','extract-grid','prepare-events']
+    reused, _ = training_plan(spec, tmp_path, grid_checkpoint=tmp_path / 'grid.pth')
+    for plan in (fresh[1:], reused):
+        extract = plan[0]
+        pos = extract.index('--cities') + 1
+        assert extract[pos:pos+2] == [spec['source_city'], spec['target_city']]
+        assert plan[-3][plan[-3].index('--mode')+1] == 'stage1_attributes'
+        for command in plan[-3:]:
+            source_file = command[command.index('--grid-latents') + 1]
+            assert Path(source_file).name == spec['source_city'] + '_latent.npz'
+            assert not any(arg.endswith(spec['target_city'] + '_latent.npz') for arg in command)
+            assert spec['target_reference'] not in command
 
 
 def test_quota_api_accepts_only_aligned_public_population_quotas():

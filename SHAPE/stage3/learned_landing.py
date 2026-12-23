@@ -187,12 +187,12 @@ def load_learned_landing(path, *, source_codes, landing_checkpoint, source_grid,
 
 
 def fit(codes, landing_checkpoint, source_grid, output, *, device="cpu", seed=42,
-        epochs=20, batch_size=512, lr=.01, patience=5, min_delta=1e-6):
+        epochs=20, batch_size=512, lr=.01, patience=5, min_delta=1e-6, grid_latents=None):
     from SHAPE.gridspec import StaticGrid
     from SHAPE.stage3.contracts import load_npz, require_current_tokenizer_training, sha256_file, write_json
     from SHAPE.stage3.grid_projection import _project_nominal_ids_to_vocabulary
     from SHAPE.stage3.group_index import repair_group_index, load_v4_transport_provenance
-    from SHAPE.stage3.landing_head import load_landing_runtime
+    from SHAPE.stage3.landing_head import ATTRIBUTE_MODES, load_landing_runtime
     from SHAPE.stage3.opportunity_rank import SpatialRankIndex, static_poi_weights
     from SHAPE.stage3.prototype_semantics import fit_train_code_attraction_semantics
     from SHAPE.stage3.rank_semantics import fit_train_rank_distance_semantics, RANK_PIECEWISE_EDGES
@@ -208,9 +208,9 @@ def fit(codes, landing_checkpoint, source_grid, output, *, device="cpu", seed=42
     reference = load_npz(codes)
     require_current_tokenizer_training(reference)
     city = str(reference["source_city"].item())
-    loaded = load_landing_runtime(landing_checkpoint, None, source_grid, device, vocabulary_policy="all_emitted")
+    loaded = load_landing_runtime(landing_checkpoint, grid_latents, source_grid, device, vocabulary_policy="all_emitted")
     head, table, _, centers, ids, _, frozen = loaded
-    if frozen.get("source_city") != city or frozen.get("landing_mode") != "l2_attributes" \
+    if frozen.get("source_city") != city or frozen.get("landing_mode") not in ATTRIBUTE_MODES \
             or frozen.get("codes_sha256") != sha256_file(codes) \
             or frozen.get("tokenizer_sha256") != str(reference["tokenizer_sha256"].item()):
         raise ValueError("source frozen head/codes/tokenizer mismatch")
@@ -337,6 +337,7 @@ def main(argv=None):
     parser.add_argument("--codes", required=True)
     parser.add_argument("--landing-checkpoint", required=True)
     parser.add_argument("--source-grid", required=True)
+    parser.add_argument("--grid-latents", help="Source Stage 1 embeddings for a stage1_attributes head")
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--seed", type=int, default=42)

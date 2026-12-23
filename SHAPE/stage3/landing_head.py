@@ -27,7 +27,9 @@ LANDING_CHECKPOINT_SCHEMA = "civic_phase3_landing_head_checkpoint_v4"
 LANDING_EVENTS_SCHEMA = "civic_phase3_landing_events_v2"
 
 
-LANDING_MODES = ("raw_m1", "l1_whitened_m1", "l2_attributes")
+STAGE1_MODE = "stage1_attributes"
+ATTRIBUTE_MODES = ("l2_attributes", STAGE1_MODE)
+LANDING_MODES = ("raw_m1", "l1_whitened_m1", *ATTRIBUTE_MODES)
 
 
 class LandingHead(nn.Module):
@@ -167,13 +169,46 @@ def apply_pooled_quantiles(table, normalization):
                    (upper - lower), 0.0, 1.0).astype(np.float32)
 
 
+def _stage1_embeddings(path, grid_ids, binding, city):
+    """Align the shared encoder's vectors by raw grid ID, never by file order."""
+    if path is None:
+        raise ValueError("stage1_attributes requires --grid-latents from extract-grid")
+    archive = load_npz(path)
+    if not {"city", "grid_ids", "embeddings", "grid_checkpoint_sha256",
+            "grid_csv_sha256"}.issubset(archive):
+        raise ValueError("Unbound Stage 1 embeddings. Re-run extract-grid with the shared checkpoint.")
+    require_scalar(archive, "city", city.lower())
+    require_scalar(archive, "grid_csv_sha256", binding["grid_csv_sha256"])
+    digest = str(require_scalar(archive, "grid_checkpoint_sha256"))
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("Invalid Stage 1 checkpoint checksum")
+    ids, values = archive["grid_ids"], archive["embeddings"]
+    if ids.ndim != 1 or ids.dtype.kind not in "iu" or values.shape != (len(ids), 64):
+        raise ValueError("Stage 1 requires integer grid_ids[N] and embeddings[N,64]")
+    aligned = SparseLatentTable(ids, values)
+    if not np.array_equal(aligned.grid_ids, grid_ids):
+        raise ValueError("Stage 1 embeddings must cover exactly the emitted static grid IDs")
+    norms = np.linalg.norm(aligned.embeddings, axis=1)
+    if not np.isfinite(norms).all() or np.any(norms <= 1e-12):
+        raise ValueError("Stage 1 embeddings must be finite and nonzero")
+    return aligned.embeddings, dict(latents_sha256=sha256_file(path),
+                                    grid_checkpoint_sha256=digest, city=city.lower())
+
+
+def landing_keys(attributes, embeddings):
+    """Keep each block at unit scale so the learned query controls their relative weight."""
+    if embeddings is None:
+        return attributes
+    return torch.cat((F.normalize(attributes, dim=-1), F.normalize(embeddings, dim=-1)), dim=-1)
+
+
 def _representation_table(mode, grid_latents, grid_csv, normalization=None,
                           *, vocabulary_policy="legacy"):
     if vocabulary_policy not in ("legacy", "all_emitted"):
         raise ValueError("unknown landing vocabulary policy")
     attributes, centers, attribute_ids, attribute_binding = \
         load_canonical_grid_attributes(grid_csv)
-    if mode == "l2_attributes":
+    if mode in ATTRIBUTE_MODES:
         if normalization is None:
             raise RuntimeError("L2 checkpoint is missing pooled quantile normalization")
         grid_ids = attribute_ids
@@ -181,6 +216,12 @@ def _representation_table(mode, grid_latents, grid_csv, normalization=None,
             city_key = infer_city(grid_csv)
         except ValueError:
             city_key = None
+        if mode == STAGE1_MODE:
+            vocabulary_policy = "all_emitted"
+            if city_key is None:
+                raise ValueError("Cannot determine Stage 1 city from grid CSV")
+        elif grid_latents is not None:
+            raise ValueError("An attributes-only head cannot use Stage 1 embeddings")
         if city_key == "CA" and vocabulary_policy == "legacy":
             active_path = Path("dataset/CA_active_grids.csv")
             if not active_path.is_file():
@@ -194,7 +235,14 @@ def _representation_table(mode, grid_latents, grid_csv, normalization=None,
             indices = np.searchsorted(attribute_ids, grid_ids)
             attributes, centers = attributes[indices], centers[indices]
         table = apply_pooled_quantiles(attributes, normalization)
-        binding = {**attribute_binding, "representation": "20d_static_attributes",
+        representation = "20d_static_attributes"
+        if mode == STAGE1_MODE:
+            embeddings, metadata = _stage1_embeddings(
+                grid_latents, grid_ids, attribute_binding, city_key)
+            table = landing_keys(torch.from_numpy(table), torch.from_numpy(embeddings)).numpy()
+            attribute_binding.update(metadata)
+            representation = "20d_static_attributes+64d_stage1"
+        binding = {**attribute_binding, "representation": representation,
                    "canonical_table_sha256": _array_sha256(table),
                    "grid_ids_sha256": _array_sha256(grid_ids),
                    "landing_vocabulary_rows": int(len(grid_ids)),
@@ -319,13 +367,15 @@ def train_landing_head(
     if mode not in LANDING_MODES:
         raise ValueError("Unsupported landing mode: %s" % mode)
     normalization = None
-    if mode == "l2_attributes":
+    if mode in ATTRIBUTE_MODES:
         normalization = fit_pooled_quantiles(
             normalization_grid_csvs or [grid_csv]
         )
     table_np, _, _, vocabulary_ids, table_binding = _representation_table(
         mode, grid_latents, grid_csv, normalization
     )
+    if mode == STAGE1_MODE and table_binding["city"] != source_city:
+        raise ValueError("Stage 1 training grid does not match the source codes city")
     train_h, train_grid, train_previous = _map_split_to_vocabulary(
         train_h, train_grid, train_previous, vocabulary_ids
     )
@@ -390,19 +440,44 @@ def train_landing_head(
     return payload
 
 
+def validate_landing_bindings(state, bindings):
+    """Do not silently mix the historical head with a Stage 1 transfer manifest."""
+    expected = STAGE1_MODE if "target_grid_latents" in bindings else "l2_attributes"
+    if state.get("landing_mode") != expected:
+        raise ValueError("Landing head mode does not match the transfer inputs")
+    if expected == STAGE1_MODE:
+        source = state["source_grid_table"]
+        for name, field in (("grid_checkpoint", "grid_checkpoint_sha256"),
+                            ("source_grid_latents", "latents_sha256"),
+                            ("source_grid", "grid_csv_sha256")):
+            if source[field] != bindings.get(name):
+                raise ValueError(f"Landing head was trained with a different {name}")
+
+
 def load_landing_runtime(checkpoint, grid_latents, grid_csv, device, *,
-                         vocabulary_policy="legacy"):
+                         vocabulary_policy="legacy", normalization=None):
     """Load a frozen head and its city-specific representation/attribute tables."""
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if state.get("schema") != LANDING_CHECKPOINT_SCHEMA:
         raise RuntimeError("Landing trajectory evaluation requires a v4 checkpoint")
     mode = state.get("landing_mode", "raw_m1")
+    if mode not in LANDING_MODES:
+        raise ValueError("Unsupported landing checkpoint mode")
     options = {} if vocabulary_policy == "legacy" else {
         "vocabulary_policy": vocabulary_policy,
     }
     table, attributes, centers, vocabulary_ids, binding = _representation_table(
-        mode, grid_latents, grid_csv, state.get("normalization"), **options
+        mode, grid_latents, grid_csv, normalization if normalization is not None
+        else state.get("normalization"), **options
     )
+    if mode == STAGE1_MODE:
+        source = state["source_grid_table"]
+        if source["grid_checkpoint_sha256"] != binding["grid_checkpoint_sha256"]:
+            raise ValueError("Source and destination must use the same Stage 1 checkpoint")
+        if binding["city"] == state["source_city"] and source["latents_sha256"] != binding["latents_sha256"]:
+            raise ValueError("Source embeddings changed since landing head training")
+    if table.shape[1] != state["model_config"]["latent_dim"]:
+        raise ValueError("Landing checkpoint and grid representation dimensions differ")
     model = LandingHead(**state["model_config"])
     model.load_state_dict(state["model_state_dict"], strict=True)
     return (model.to(device).eval(), torch.from_numpy(table).to(device),
@@ -427,7 +502,7 @@ def train_main(argv=None):
     parser.add_argument("--weight-decay", type=float, default=1e-5)
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--mode", choices=("l2_attributes",), default="l2_attributes")
+    parser.add_argument("--mode", choices=ATTRIBUTE_MODES, default="l2_attributes")
     parser.add_argument(
         "--normalization-grid-csv", action="append", default=[],
         help="Grid CSVs pooled to fit the L2 20-D q05/q95 normalizer",

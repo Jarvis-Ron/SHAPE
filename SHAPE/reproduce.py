@@ -32,6 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = {'equal_complete_users_v1'}
 MODEL_INPUTS = ('tokenizer_checkpoint', 'landing_checkpoint',
                 'learned_landing_checkpoint', 'learned_context_checkpoint')
+STAGE1_INPUTS = ('grid_checkpoint', 'source_grid_latents', 'target_grid_latents')
+STAGE1_MECHANISM = 'shape_stage1_attributes_v1'
 
 
 def require_bindings(spec, keys):
@@ -39,6 +41,14 @@ def require_bindings(spec, keys):
         if not spec.get(key) or key not in spec.get('expected_sha256', {}):
             hint = ' Train first and use the resulting fit/transfer.json.' if key in MODEL_INPUTS else ''
             raise ValueError('Latest SHAPE requires a bound input with an expected checksum: ' + key + hint)
+
+
+def check_grid_inputs(spec):
+    # Archived transfers can include grid.pth for provenance without using it at landing.
+    if spec.get('mechanism') == STAGE1_MECHANISM:
+        require_bindings(spec, STAGE1_INPUTS)
+    elif any(key in spec or key in spec['expected_sha256'] for key in STAGE1_INPUTS[1:]):
+        raise ValueError('Grid embeddings require the Stage 1 landing mechanism')
 
 
 def read_spec(path, *, require_fitted=True):
@@ -51,11 +61,12 @@ def read_spec(path, *, require_fitted=True):
         raise ValueError('The reference generation seeds must not change')
     for key in ('source_codes', 'landing_checkpoint', 'source_grid', 'target_grid',
                 'target_reference', 'home_quota', 'source_events', 'tokenizer_checkpoint',
-                'grid_checkpoint', 'user_selection', 'evaluation_metadata',
+                *STAGE1_INPUTS, 'user_selection', 'evaluation_metadata',
                 'learned_landing_checkpoint', 'learned_context_checkpoint'):
         if spec.get(key):
             spec[key] = str((path.parent / spec[key]).resolve())
     require_bindings(spec, ('home_quota', 'user_selection', 'evaluation_metadata'))
+    check_grid_inputs(spec)
     if require_fitted:
         require_bindings(spec, MODEL_INPUTS)
     return spec
@@ -64,6 +75,7 @@ def read_spec(path, *, require_fitted=True):
 def check_inputs(spec, *, generation=False, require_fitted=True):
     bindings = {}
     require_bindings(spec, ('home_quota',))
+    check_grid_inputs(spec)
     if require_fitted:
         require_bindings(spec, MODEL_INPUTS)
     for key, expected in spec['expected_sha256'].items():
@@ -130,6 +142,7 @@ def generate(spec, output, device, lanes=1, *, archived=False):
         source_city=spec['source_city'], target_city=spec['target_city'],
         personal_scale=dict(FIXED_VARIANT), sampling_seeds=tuple(spec['seeds']),
         target_home_quota=quota, progress=announce,
+        target_grid_latents=spec.get('target_grid_latents'),
         learned_landing_checkpoint=spec.get('learned_landing_checkpoint'),
         learned_context_checkpoint=spec.get('learned_context_checkpoint'),
         **({'archived_home_quota': True} if archived else {}))
@@ -152,7 +165,7 @@ def generate(spec, output, device, lanes=1, *, archived=False):
     write_json(output / 'runtime.json', _jsonable(provenance))
     write_json(output / 'manifest.json', dict(status='complete', direction=spec['direction'],
         configuration=FIXED_VARIANT, seeds=spec['seeds'], input_sha256=bindings,
-        mechanism='shape_source_learned_context_v2',
+        mechanism=spec.get('mechanism', 'shape_source_learned_context_v2'),
         tokenizer_training_contract=TOKENIZER_TRAINING_CONTRACT,
         target_reference_read_by_generation=False,
         target_checkin_generation_use='archived_aggregate_home_quota_only' if archived else 'none',
